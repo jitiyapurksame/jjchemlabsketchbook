@@ -6,8 +6,13 @@ Engine Room, Pixel Power Lab), each walking through a 6-step Lab Ticket
 XP/badges, a "Cookbook" revision view, and CSV export for Anki.
 
 Single static file, no build step, no backend. Progress is saved in the
-browser's `localStorage` under the key `chem-lab-v1`, so it's private to
-whichever device/browser it's opened on.
+browser, so it's private to whichever device/browser it's opened on:
+- Progress and answers: `localStorage`, key `chem-lab-v1` (small).
+- Sketches: IndexedDB database `chem-lab-sketches` (big). `localStorage` only
+  keeps `true` as a "sketch exists" flag. Old sketches are moved over
+  automatically the first time the fixed version opens.
+- If a save ever fails (device full), a red warning banner appears instead of
+  failing silently.
 
 ## Deploy to Vercel
 

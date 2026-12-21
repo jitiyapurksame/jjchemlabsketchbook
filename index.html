@@ -273,6 +273,12 @@
   .timerbtn.running{border-color:var(--gold);color:var(--gold);}
   .examreveal{padding:14px;background:rgba(111,162,132,0.10);border-left:4px solid var(--sage);
     border-radius:8px;font-size:14px;line-height:1.5;color:var(--text-light);margin-top:6px;}
+  .savewarn{position:fixed;left:10px;right:10px;bottom:10px;z-index:9999;display:none;
+    background:#3a1418;color:#fff;border:2px solid #e05a5a;border-radius:14px;padding:12px 14px;
+    font-size:14px;line-height:1.4;box-shadow:0 6px 20px rgba(0,0,0,.5);}
+  .savewarn b{color:#ffd37a;}
+  .savewarn button{margin-top:8px;font:inherit;font-weight:700;border:0;border-radius:10px;padding:8px 14px;
+    background:#ffd37a;color:#1a1a2e;cursor:pointer;}
 </style>
 </head>
 <body>
@@ -1756,7 +1762,70 @@ const ZOOM_LINKS = {
 
 const STORAGE_KEY = 'chem-lab-v1';
 
-/* ============ STATE ============ */
+/* ============ STORAGE ============
+   Small stuff (progress, answers) lives in localStorage (~5 MB limit).
+   Sketches are BIG (full-size PNGs) so they live in IndexedDB instead, and
+   state.missions[id].sketchBefore etc. is just `true` ("a sketch exists").
+   sketchCache keeps the pictures in memory so the rest of the app stays synchronous. */
+const SKETCH_FIELDS = ['sketchBefore','sketchAfter','coldstartSketch'];
+const sketchCache = {};          // 'missionId|field' -> data URL
+let idbOk = true;                // false if IndexedDB isn't usable (e.g. some private modes)
+
+const sketchDB = (function(){
+  let dbp = null;
+  function open(){
+    if(dbp) return dbp;
+    dbp = new Promise((res,rej)=>{
+      try{
+        if(!window.indexedDB){ rej(new Error('no indexedDB')); return; }
+        const r = indexedDB.open('chem-lab-sketches', 1);
+        r.onupgradeneeded = ()=>{ r.result.createObjectStore('s'); };
+        r.onsuccess = ()=>res(r.result);
+        r.onerror = ()=>rej(r.error);
+      }catch(e){ rej(e); }
+    });
+    return dbp;
+  }
+  function run(mode, fn){
+    return open().then(db=>new Promise((res,rej)=>{
+      const t = db.transaction('s', mode);
+      fn(t.objectStore('s'));
+      t.oncomplete = ()=>res();
+      t.onerror = t.onabort = ()=>rej(t.error || new Error('idb tx failed'));
+    }));
+  }
+  return {
+    put(k,v){ return run('readwrite', st=>st.put(v,k)); },
+    del(k){ return run('readwrite', st=>st.delete(k)); },
+    all(){
+      return open().then(db=>new Promise((res,rej)=>{
+        const out = {};
+        const t = db.transaction('s','readonly');
+        const req = t.objectStore('s').openCursor();
+        req.onsuccess = ()=>{ const c = req.result; if(c){ out[c.key]=c.value; c.continue(); } };
+        t.oncomplete = ()=>res(out);
+        t.onerror = t.onabort = ()=>rej(t.error || new Error('idb read failed'));
+      }));
+    }
+  };
+})();
+
+function showSaveWarning(detail){
+  let el = document.getElementById('saveWarn');
+  if(!el){
+    el = document.createElement('div');
+    el.id = 'saveWarn'; el.className = 'savewarn';
+    el.innerHTML = '<b>⚠️ Oops! I can\u2019t save right now.</b><br>' +
+      'This device is full, so your newest work might not be kept. Please tell a grown-up!<br>' +
+      '<small style="opacity:.75">Grown-up: free up browser/storage space, or clear this site\u2019s data AFTER the old sketches are moved. Details: <span id="saveWarnWhy"></span></small><br>' +
+      '<button onclick="this.parentNode.style.display=\'none\'">OK</button>';
+    document.body.appendChild(el);
+  }
+  const why = document.getElementById('saveWarnWhy');
+  if(why) why.textContent = detail || 'storage full';
+  el.style.display = 'block';
+}
+
 function loadState(){
   try{
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -1765,9 +1834,55 @@ function loadState(){
   return { missions:{} };
 }
 function saveState(){
-  try{ localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }catch(e){}
+  try{
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    return true;
+  }catch(e){
+    showSaveWarning((e && e.name) || 'save failed');
+    return false;
+  }
 }
 let state = loadState();
+
+/* Move any old big sketches out of localStorage into IndexedDB (one time, safe:
+   IndexedDB write first, THEN shrink localStorage). Also fills sketchCache. */
+function bootStorage(){
+  let legacy = []; // [missionId, field, dataUrl]
+  Object.keys(state.missions||{}).forEach(id=>{
+    SKETCH_FIELDS.forEach(f=>{
+      const v = state.missions[id][f];
+      if(typeof v === 'string' && v.indexOf('data:')===0){ legacy.push([id,f,v]); sketchCache[id+'|'+f]=v; }
+    });
+  });
+  return sketchDB.all().then(map=>{
+    Object.keys(map).forEach(k=>{ if(!(k in sketchCache)) sketchCache[k]=map[k]; });
+    // make sure every flagged sketch is really there; un-flag ones that are lost
+    if(!legacy.length) return;
+    return Promise.all(legacy.map(x=>sketchDB.put(x[0]+'|'+x[1], x[2]))).then(()=>{
+      legacy.forEach(x=>{ state.missions[x[0]][x[1]] = true; });
+      saveState();
+    });
+  }).catch(()=>{
+    idbOk = false; // keep old sketches exactly as they were in localStorage
+  }).then(()=>{
+    try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist(); }catch(e){}
+  });
+}
+function getSketch(id, field){ return sketchCache[id+'|'+field] || null; }
+function setSketch(id, field, dataUrl){
+  const ms = getM(id);
+  const k = id+'|'+field;
+  if(dataUrl){ sketchCache[k] = dataUrl; } else { delete sketchCache[k]; }
+  if(idbOk){
+    ms[field] = dataUrl ? true : null;
+    const job = dataUrl ? sketchDB.put(k, dataUrl) : sketchDB.del(k);
+    job.catch(e=>showSaveWarning('sketch save failed'));
+    saveState();
+  } else {
+    ms[field] = dataUrl || null;   // fallback: old behaviour, but now we warn if it fails
+    saveState();
+  }
+}
 function getM(id){
   if(!state.missions[id]) state.missions[id] = { step:0, notice:[], guess:null, guessOwn:'', watch:[], sketchBefore:null, sketchAfter:null, explainWord:null, label:null, labelFirstTry:null, labelFirstCorrect:null, done:false, started:false, fadingDone:false, coldstartDone:false, coldstartSketch:null };
   return state.missions[id];
@@ -2361,7 +2476,7 @@ function setupCanvasRig(key){
   sketchRigs[key] = rig;
 
   // restore saved drawing, if any
-  const saved = ms[SKETCH_FIELD_MAP[key]];
+  const saved = getSketch(currentMissionId, SKETCH_FIELD_MAP[key]);
   if(saved){
     const img = new Image();
     img.onload = ()=>{ ctx.drawImage(img, 0, 0, cssW, cssH); };
@@ -2449,15 +2564,13 @@ function clearSketch(key){
   const rig = sketchRigs[key];
   rig.ctx.clearRect(0,0,rig.cssW,rig.cssH);
   rig.undoStack = [];
-  persistCanvas(key);
+  setSketch(currentMissionId, SKETCH_FIELD_MAP[key], null);
 }
 
 function persistCanvas(key){
   const rig = sketchRigs[key];
-  const ms = getM(currentMissionId);
   const dataUrl = rig.canvas.toDataURL('image/png');
-  ms[SKETCH_FIELD_MAP[key]] = dataUrl;
-  saveState();
+  setSketch(currentMissionId, SKETCH_FIELD_MAP[key], dataUrl);
 }
 
 /* ============ SUMMARY / COOKBOOK SHARED CARD ============ */
@@ -2472,9 +2585,9 @@ function sumCardHTML(m, ms){
       <div class="sumrow"><div class="k">I NOTICED</div><div class="v">${noticeText}</div></div>
       <div class="sumrow"><div class="k">MY GUESS</div><div class="v">${guessText}</div></div>
       <div class="sumrow"><div class="k">WHAT HAPPENED</div><div class="v">${watchText}</div></div>
-      ${(ms.sketchBefore||ms.sketchAfter) ? `<div class="sumrow"><div class="k">MY SKETCHES</div><div class="sketchsumrow">
-        ${ms.sketchBefore?`<img class="sketchthumb" src="${ms.sketchBefore}" alt="Before sketch">`:''}
-        ${ms.sketchAfter?`<img class="sketchthumb" src="${ms.sketchAfter}" alt="After sketch">`:''}
+      ${(getSketch(m.id,'sketchBefore')||getSketch(m.id,'sketchAfter')) ? `<div class="sumrow"><div class="k">MY SKETCHES</div><div class="sketchsumrow">
+        ${getSketch(m.id,'sketchBefore')?`<img class="sketchthumb" src="${getSketch(m.id,'sketchBefore')}" alt="Before sketch">`:''}
+        ${getSketch(m.id,'sketchAfter')?`<img class="sketchthumb" src="${getSketch(m.id,'sketchAfter')}" alt="After sketch">`:''}
       </div></div>` : ''}
       <div class="sumrow"><div class="k">MY EXPLANATION</div><div class="v">${explainText}</div></div>
       <div class="sumrow"><div class="k">TYPE OF CHANGE</div><div class="v">${labelText}</div></div>
@@ -2569,7 +2682,8 @@ function exportAnkiCSV(){
 }
 
 /* ============ INIT ============ */
-renderHome();
+// Load sketches first, but never let a slow database block the app.
+Promise.race([ bootStorage(), new Promise(r=>setTimeout(r,2500)) ]).then(renderHome, renderHome);
 </script>
 </body>
 </html>
